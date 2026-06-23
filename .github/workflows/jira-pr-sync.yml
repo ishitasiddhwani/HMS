@@ -1,0 +1,107 @@
+name: Jira PR Sync
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+
+jobs:
+  sync-jira:
+    # Only run when the PR is actually merged (not just closed)
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Extract Jira ticket ID from PR
+        id: extract
+        run: |
+          # Look for Jira ticket in PR title, body, branch name, or commit messages
+          PR_TITLE="${{ github.event.pull_request.title }}"
+          PR_BODY="${{ github.event.pull_request.body }}"
+          BRANCH="${{ github.event.pull_request.head.ref }}"
+
+          # Try to extract SCRUM-XXX pattern from title, body, or branch
+          TICKET=$(echo "$PR_TITLE $PR_BODY $BRANCH" | grep -oP '(SCRUM|HMS)-\d+' | head -1)
+
+          if [ -z "$TICKET" ]; then
+            echo "No Jira ticket found in PR title, body, or branch name — skipping"
+            echo "ticket=" >> $GITHUB_OUTPUT
+          else
+            echo "Found Jira ticket: $TICKET"
+            echo "ticket=$TICKET" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Transition Jira ticket to Done
+        if: steps.extract.outputs.ticket != ''
+        run: |
+          TICKET="${{ steps.extract.outputs.ticket }}"
+          JIRA_BASE="https://epam-team-ij9vvl2l.atlassian.net"
+          PR_URL="${{ github.event.pull_request.html_url }}"
+          PR_TITLE="${{ github.event.pull_request.title }}"
+          MERGED_BY="${{ github.event.pull_request.merged_by.login }}"
+
+          echo "Transitioning $TICKET → Done..."
+
+          # Get available transitions
+          TRANSITIONS=$(curl -s \
+            -u "${{ secrets.JIRA_EMAIL }}:${{ secrets.JIRA_API_TOKEN }}" \
+            -H "Content-Type: application/json" \
+            "$JIRA_BASE/rest/api/3/issue/$TICKET/transitions")
+
+          DONE_ID=$(echo "$TRANSITIONS" | python3 -c "
+          import sys, json
+          t = json.load(sys.stdin)
+          done = [x['id'] for x in t.get('transitions', []) if x['name'].lower() == 'done']
+          print(done[0] if done else '')
+          ")
+
+          if [ -z "$DONE_ID" ]; then
+            echo "Could not find 'Done' transition for $TICKET — available transitions:"
+            echo "$TRANSITIONS" | python3 -c "import sys,json; [print(f'  [{x[\"id\"]}] {x[\"name\"]}') for x in json.load(sys.stdin).get('transitions',[])]"
+            exit 1
+          fi
+
+          # Transition to Done
+          curl -s -o /dev/null -w "%{http_code}" \
+            -u "${{ secrets.JIRA_EMAIL }}:${{ secrets.JIRA_API_TOKEN }}" \
+            -H "Content-Type: application/json" \
+            -X POST \
+            -d "{\"transition\":{\"id\":\"$DONE_ID\"}}" \
+            "$JIRA_BASE/rest/api/3/issue/$TICKET/transitions"
+
+          echo ""
+          echo "✅ $TICKET transitioned to Done"
+
+      - name: Post merge comment on Jira ticket
+        if: steps.extract.outputs.ticket != ''
+        run: |
+          TICKET="${{ steps.extract.outputs.ticket }}"
+          JIRA_BASE="https://epam-team-ij9vvl2l.atlassian.net"
+          PR_URL="${{ github.event.pull_request.html_url }}"
+          MERGED_BY="${{ github.event.pull_request.merged_by.login }}"
+          MERGE_COMMIT="${{ github.event.pull_request.merge_commit_sha }}"
+
+          curl -s -o /dev/null -w "%{http_code}" \
+            -u "${{ secrets.JIRA_EMAIL }}:${{ secrets.JIRA_API_TOKEN }}" \
+            -H "Content-Type: application/json" \
+            -X POST \
+            -d "{
+              \"body\": {
+                \"type\": \"doc\",
+                \"version\": 1,
+                \"content\": [{
+                  \"type\": \"paragraph\",
+                  \"content\": [
+                    {\"type\": \"text\", \"text\": \"✅ PR merged into main by \"},
+                    {\"type\": \"text\", \"text\": \"$MERGED_BY\", \"marks\": [{\"type\": \"strong\"}]},
+                    {\"type\": \"text\", \"text\": \". Vulnerability fixes are now live.\\n\"},
+                    {\"type\": \"text\", \"text\": \"PR: $PR_URL\\n\"},
+                    {\"type\": \"text\", \"text\": \"Merge commit: $MERGE_COMMIT\"}
+                  ]
+                }]
+              }
+            }" \
+            "$JIRA_BASE/rest/api/3/issue/$TICKET/comment"
+
+          echo ""
+          echo "✅ Merge comment posted to $TICKET"
